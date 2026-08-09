@@ -96,7 +96,9 @@ fun AdvancedSettingsScreen(
         Settings.PREF_CUSTOM_CURRENCY_KEY,
         Settings.PREF_MORE_POPUP_KEYS,
         Settings.PREF_TIMESTAMP_FORMAT,
-        VoiceInput.PREF_API_KEY,
+        VoiceInput.PREF_ENGINE,
+        if (VoiceInput.ENGINE_OPENAI == prefs.getString(VoiceInput.PREF_ENGINE, VoiceInput.ENGINE_DEFAULT))
+            VoiceInput.PREF_API_KEY else null,
         VoiceInput.PREF_FULLSCREEN_PANEL,
         "glide_lib_import_debug",
         SettingsWithoutKey.BACKUP_RESTORE,
@@ -246,6 +248,13 @@ fun createAdvancedSettings(context: Context) = listOf(
     },
     Setting(context, Settings.PREF_TIMESTAMP_FORMAT, R.string.timestamp_format_title) { setting ->
         TextInputPreference(setting, Defaults.PREF_TIMESTAMP_FORMAT, stringResource(R.string.timestamp_description)) { checkTimestampFormat(it) }
+    },
+    Setting(context, VoiceInput.PREF_ENGINE, R.string.voice_engine_title, R.string.voice_engine_description) {
+        val items = listOf(
+            stringResource(R.string.voice_engine_sherpa) to VoiceInput.ENGINE_SHERPA,
+            stringResource(R.string.voice_engine_openai) to VoiceInput.ENGINE_OPENAI,
+        )
+        ListPreference(it, items, VoiceInput.ENGINE_DEFAULT)
     },
     Setting(context, VoiceInput.PREF_API_KEY, R.string.openai_api_key_title) { setting ->
         TextInputPreference(setting, "", stringResource(R.string.openai_api_key_description))

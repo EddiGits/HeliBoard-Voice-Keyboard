@@ -39,15 +39,25 @@ import helium314.keyboard.latin.permissions.PermissionsUtil;
 import helium314.keyboard.latin.utils.DeviceProtectedUtils;
 
 /**
- * Built-in voice input. The mic key records audio, transcribes it with
- * OpenAI's transcription API, and commits the result as text. Two UIs:
- * an inline recording bar over the toolbar (default, Gboard-style) and an
- * optional full-screen panel over the keys. Model, audio quality, and
- * endpoint are fixed; only the API key is configurable (Settings → Advanced).
+ * Built-in voice input behind the mic key, with two selectable engines
+ * (Settings → Advanced):
+ * <ul>
+ * <li>On-device (default): streaming recognition with sherpa-onnx. Text
+ * appears live while speaking, finished utterances are committed as you go,
+ * and nothing leaves the device. The model is downloaded once on first use.</li>
+ * <li>OpenAI API: records audio and sends it to OpenAI's transcription API;
+ * requires an API key.</li>
+ * </ul>
+ * Two UIs: an inline recording bar over the toolbar (default, Gboard-style)
+ * and an optional full-screen panel over the keys.
  */
 public class VoiceInput {
     public static final String PREF_API_KEY = "openai_api_key";
     public static final String PREF_FULLSCREEN_PANEL = "voice_fullscreen_panel";
+    public static final String PREF_ENGINE = "voice_engine";
+    public static final String ENGINE_SHERPA = "sherpa";
+    public static final String ENGINE_OPENAI = "openai";
+    public static final String ENGINE_DEFAULT = ENGINE_SHERPA;
 
     private static final String API_URL = "https://api.openai.com/v1/audio/transcriptions";
     private static final String MODEL = "gpt-transcribe";
@@ -68,13 +78,17 @@ public class VoiceInput {
 
     private MediaRecorder mRecorder;
     private File mAudioFile;
+    private SherpaStt.Session mSherpaSession;
     private PopupWindow mPopup;
     private TextView mTimerText;
+    private TextView mPartialText;
+    private TextView mDownloadText;
     private View mLevelBar;
     private Button mPauseBtn;
     private boolean mRecording = false;
     private boolean mPaused = false;
     private boolean mProcessing = false;
+    private boolean mDownloading = false;
     private long mStartTime = 0;
     private long mPausedElapsedMs = 0;
 
@@ -121,14 +135,9 @@ public class VoiceInput {
     }
 
     private void onVoiceKeyInner() {
-        if (mRecording || mProcessing) return;
+        if (mRecording || mProcessing || mDownloading) return;
 
         final SharedPreferences prefs = DeviceProtectedUtils.getSharedPreferences(mLatinIme);
-        final String apiKey = prefs.getString(PREF_API_KEY, "");
-        if (apiKey == null || apiKey.isEmpty()) {
-            toast("Set your OpenAI API key in HeliBoard Settings → Advanced");
-            return;
-        }
         if (!PermissionsUtil.checkAllPermissionsGranted(mLatinIme, Manifest.permission.RECORD_AUDIO)) {
             toast("Allow microphone for HeliBoard in system settings");
             final Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
@@ -139,7 +148,90 @@ public class VoiceInput {
             } catch (Exception ignored) {}
             return;
         }
-        startRecording();
+        if (ENGINE_OPENAI.equals(prefs.getString(PREF_ENGINE, ENGINE_DEFAULT))) {
+            final String apiKey = prefs.getString(PREF_API_KEY, "");
+            if (apiKey == null || apiKey.isEmpty()) {
+                toast("Set your OpenAI API key in HeliBoard Settings → Advanced");
+                return;
+            }
+            startRecording();
+        } else if (SherpaStt.isModelInstalled(mLatinIme)) {
+            startSherpaSession();
+        } else {
+            startModelDownload();
+        }
+    }
+
+    private void startSherpaSession() {
+        mRecording = true;
+        mPaused = false;
+        mPausedElapsedMs = 0;
+        mStartTime = System.currentTimeMillis();
+        mSherpaSession = SherpaStt.startSession(mLatinIme, new SherpaStt.SessionListener() {
+            @Override
+            public void onPartialText(final String text) {
+                if (mPartialText != null) mPartialText.setText(text);
+            }
+
+            @Override
+            public void onSegmentText(final String text) {
+                mLatinIme.onTextInput(text + " ");
+            }
+
+            @Override
+            public void onFinalText(final String text) {
+                mSherpaSession = null;
+                mProcessing = false;
+                mRecording = false;
+                dismissPopup();
+                if (!text.isEmpty()) mLatinIme.onTextInput(text);
+            }
+
+            @Override
+            public void onAudioLevel(final float level) {
+                if (mLevelBar == null || mPaused) return;
+                final int width = dp(24) + (int) (Math.min(1.0f, level) * dp(120));
+                final ViewGroup.LayoutParams params = mLevelBar.getLayoutParams();
+                params.width = width;
+                mLevelBar.setLayoutParams(params);
+            }
+
+            @Override
+            public void onError(final String message) {
+                mSherpaSession = null;
+                toast("Voice input error: " + message);
+                cancel();
+            }
+        });
+        renderUi();
+        mHandler.post(mTimerTick);
+    }
+
+    private void startModelDownload() {
+        mDownloading = true;
+        showDownloadBar();
+        SherpaStt.downloadModel(mLatinIme, new SherpaStt.DownloadListener() {
+            @Override
+            public void onProgress(final int percent) {
+                if (mDownloadText != null)
+                    mDownloadText.setText("Downloading voice model… " + percent + "%");
+            }
+
+            @Override
+            public void onDone() {
+                mDownloading = false;
+                dismissPopup();
+                startSherpaSession();
+            }
+
+            @Override
+            public void onError(final String message) {
+                mDownloading = false;
+                dismissPopup();
+                if (!SherpaStt.DOWNLOAD_CANCELLED.equals(message))
+                    toast("Voice model download failed: " + message);
+            }
+        });
     }
 
     /** Cancels any active recording and hides the UI; safe to call anytime. */
@@ -147,6 +239,14 @@ public class VoiceInput {
         mHandler.removeCallbacks(mTimerTick);
         mHandler.removeCallbacks(mLevelTick);
         releaseRecorder();
+        if (mSherpaSession != null) {
+            mSherpaSession.cancel();
+            mSherpaSession = null;
+        }
+        if (mDownloading) {
+            SherpaStt.cancelDownload();
+            mDownloading = false;
+        }
         mRecording = false;
         mPaused = false;
         mProcessing = false;
@@ -191,7 +291,21 @@ public class VoiceInput {
     }
 
     private void togglePause() {
-        if (!mRecording || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+        if (!mRecording) return;
+        if (mSherpaSession != null) {
+            mPaused = !mPaused;
+            mSherpaSession.setPaused(mPaused);
+            if (mPauseBtn != null) mPauseBtn.setText(pauseLabel());
+            if (mPaused) {
+                mPausedElapsedMs += System.currentTimeMillis() - mStartTime;
+                mHandler.removeCallbacks(mTimerTick);
+            } else {
+                mStartTime = System.currentTimeMillis();
+                mHandler.post(mTimerTick);
+            }
+            return;
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
         try {
             if (mPaused) {
                 mRecorder.resume();
@@ -222,6 +336,13 @@ public class VoiceInput {
         if (!mRecording) return;
         mHandler.removeCallbacks(mTimerTick);
         mHandler.removeCallbacks(mLevelTick);
+        if (mSherpaSession != null) {
+            // remaining text arrives via onFinalText, which also dismisses the UI
+            mProcessing = true;
+            renderUi();
+            mSherpaSession.stop();
+            return;
+        }
         mRecording = false;
         mPaused = false;
         try {
@@ -383,24 +504,40 @@ public class VoiceInput {
             mTimerText.setTextSize(18);
             bar.addView(mTimerText);
 
-            // live level meter fills the middle
-            final LinearLayout levelContainer = new LinearLayout(ctx);
-            levelContainer.setGravity(Gravity.CENTER_VERTICAL);
-            final LinearLayout.LayoutParams levelContParams =
-                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT);
-            levelContParams.weight = 1f;
-            levelContParams.setMargins(dp(12), 0, dp(12), 0);
-            levelContainer.setLayoutParams(levelContParams);
-            mLevelBar = new View(ctx);
-            final LinearLayout.LayoutParams levelParams =
-                    new LinearLayout.LayoutParams(dp(24), dp(5));
-            mLevelBar.setLayoutParams(levelParams);
-            final GradientDrawable levelBg = new GradientDrawable();
-            levelBg.setColor(Color.parseColor(ACCENT));
-            levelBg.setCornerRadius(dp(3));
-            mLevelBar.setBackground(levelBg);
-            levelContainer.addView(mLevelBar);
-            bar.addView(levelContainer);
+            if (mSherpaSession != null) {
+                // live transcript fills the middle
+                mPartialText = new TextView(ctx);
+                mPartialText.setTextColor(Color.parseColor(TEXT_DIM));
+                mPartialText.setTextSize(15);
+                mPartialText.setSingleLine(true);
+                mPartialText.setEllipsize(android.text.TextUtils.TruncateAt.START);
+                mPartialText.setGravity(Gravity.CENTER_VERTICAL);
+                final LinearLayout.LayoutParams partialParams =
+                        new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT);
+                partialParams.weight = 1f;
+                partialParams.setMargins(dp(12), 0, dp(12), 0);
+                mPartialText.setLayoutParams(partialParams);
+                bar.addView(mPartialText);
+            } else {
+                // live level meter fills the middle
+                final LinearLayout levelContainer = new LinearLayout(ctx);
+                levelContainer.setGravity(Gravity.CENTER_VERTICAL);
+                final LinearLayout.LayoutParams levelContParams =
+                        new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT);
+                levelContParams.weight = 1f;
+                levelContParams.setMargins(dp(12), 0, dp(12), 0);
+                levelContainer.setLayoutParams(levelContParams);
+                mLevelBar = new View(ctx);
+                final LinearLayout.LayoutParams levelParams =
+                        new LinearLayout.LayoutParams(dp(24), dp(5));
+                mLevelBar.setLayoutParams(levelParams);
+                final GradientDrawable levelBg = new GradientDrawable();
+                levelBg.setColor(Color.parseColor(ACCENT));
+                levelBg.setCornerRadius(dp(3));
+                mLevelBar.setBackground(levelBg);
+                levelContainer.addView(mLevelBar);
+                bar.addView(levelContainer);
+            }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 mPauseBtn = makeRoundIcon(pauseLabel(), KEY_SPECIAL, new View.OnClickListener() {
@@ -418,6 +555,59 @@ public class VoiceInput {
                 public void onClick(View v) { finishRecording(); }
             }));
         }
+
+        outer.addView(bar);
+        final int[] loc = new int[2];
+        anchor.getLocationInWindow(loc);
+        mPopup = new PopupWindow(outer, anchor.getWidth(), dp(66));
+        mPopup.setClippingEnabled(false);
+        mPopup.showAtLocation(anchor, Gravity.NO_GRAVITY, loc[0], loc[1]);
+    }
+
+    /** Progress bar shown while the on-device model downloads on first use. */
+    private void showDownloadBar() {
+        dismissPopup();
+        final Context ctx = mLatinIme;
+        final View anchor = KeyboardSwitcher.getInstance().getMainKeyboardView();
+        if (anchor == null || anchor.getWindowToken() == null) return;
+
+        final LinearLayout outer = new LinearLayout(ctx);
+        outer.setPadding(dp(8), dp(6), dp(8), dp(4));
+        outer.setClickable(true);
+
+        final LinearLayout bar = new LinearLayout(ctx);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(dp(16), 0, dp(10), 0);
+        final GradientDrawable barBg = new GradientDrawable();
+        barBg.setColor(Color.parseColor(BAR_BG));
+        barBg.setCornerRadius(dp(28));
+        bar.setBackground(barBg);
+        bar.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
+
+        final ProgressBar spinner = new ProgressBar(ctx);
+        final LinearLayout.LayoutParams spinParams =
+                new LinearLayout.LayoutParams(dp(22), dp(22));
+        spinParams.setMargins(0, 0, dp(12), 0);
+        spinner.setLayoutParams(spinParams);
+        bar.addView(spinner);
+
+        mDownloadText = new TextView(ctx);
+        mDownloadText.setText("Downloading voice model (~" + SherpaStt.MODEL_SIZE_MB + " MB)…");
+        mDownloadText.setTextColor(Color.parseColor(TEXT));
+        mDownloadText.setTextSize(15);
+        mDownloadText.setSingleLine(true);
+        final LinearLayout.LayoutParams textParams =
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        textParams.weight = 1f;
+        mDownloadText.setLayoutParams(textParams);
+        bar.addView(mDownloadText);
+
+        bar.addView(makeRoundIcon("✕", KEY_SPECIAL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { cancel(); }
+        }));
 
         outer.addView(bar);
         final int[] loc = new int[2];
@@ -486,6 +676,17 @@ public class VoiceInput {
             mLevelBar.setBackground(levelBg);
             levelContainer.addView(mLevelBar);
             panel.addView(levelContainer);
+
+            if (mSherpaSession != null) {
+                mPartialText = new TextView(ctx);
+                mPartialText.setTextColor(Color.parseColor(TEXT_DIM));
+                mPartialText.setTextSize(16);
+                mPartialText.setGravity(Gravity.CENTER);
+                mPartialText.setMaxLines(2);
+                mPartialText.setEllipsize(android.text.TextUtils.TruncateAt.START);
+                mPartialText.setPadding(dp(24), dp(10), dp(24), 0);
+                panel.addView(mPartialText);
+            }
 
             final LinearLayout controls = new LinearLayout(ctx);
             controls.setOrientation(LinearLayout.HORIZONTAL);
@@ -578,6 +779,8 @@ public class VoiceInput {
             mPopup = null;
         }
         mTimerText = null;
+        mPartialText = null;
+        mDownloadText = null;
         mLevelBar = null;
         mPauseBtn = null;
     }

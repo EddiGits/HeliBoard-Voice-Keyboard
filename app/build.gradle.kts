@@ -1,5 +1,7 @@
 import com.android.build.api.variant.ApplicationVariant
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.net.URI
+import java.security.MessageDigest
 
 plugins {
     id("com.android.application")
@@ -124,7 +126,53 @@ android {
     }
 }
 
+// sherpa-onnx publishes its Android library only as a release asset, so fetch it
+// once into app/libs and verify the checksum instead of adding a Maven repository
+val sherpaOnnxVersion = "1.13.4"
+val sherpaOnnxAar = File(projectDir, "libs/sherpa-onnx-$sherpaOnnxVersion.aar")
+
+val downloadSherpaOnnx by tasks.registering {
+    // capture only plain values so the task stays configuration-cache compatible
+    val aarFile = sherpaOnnxAar
+    val version = sherpaOnnxVersion
+    val expectedSha256 = "03f9c4df965f21c71269365a7951a7f23b5696fddd093fa318c80d65550ab780"
+    outputs.file(aarFile)
+    doLast {
+        fun sha256Of(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(65536)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
+        if (aarFile.exists() && sha256Of(aarFile) == expectedSha256) return@doLast
+        aarFile.parentFile.mkdirs()
+        val url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/" +
+                "v$version/sherpa-onnx-$version.aar"
+        println("Downloading $url")
+        val tmp = File(aarFile.parentFile, aarFile.name + ".part")
+        URI(url).toURL().openStream().use { input ->
+            tmp.outputStream().use { output -> input.copyTo(output) }
+        }
+        val actual = sha256Of(tmp)
+        if (actual != expectedSha256) {
+            tmp.delete()
+            throw GradleException("sherpa-onnx AAR checksum mismatch: expected $expectedSha256, got $actual")
+        }
+        tmp.renameTo(aarFile)
+    }
+}
+tasks.named("preBuild") { dependsOn(downloadSherpaOnnx) }
+
 dependencies {
+    // on-device streaming speech recognition for the mic key
+    implementation(files(sherpaOnnxAar))
+
     // androidx
     implementation("androidx.core:core-ktx:1.17.0") // 1.18.0 requires minSdk 23
     implementation("androidx.recyclerview:recyclerview:1.4.0")

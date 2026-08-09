@@ -240,6 +240,14 @@
     <string name="backup_restored">Backup restored</string>
     <!-- Preferences item for format for timestamp keycode -->
     <string name="timestamp_format_title">Format for timestamp key</string>
+    <!-- Title for the voice input engine chooser -->
+    <string name="voice_engine_title">Voice input engine</string>
+    <!-- Description for the voice input engine chooser -->
+    <string name="voice_engine_description">On-device transcribes offline with live text (downloads a 45 MB model on first use); OpenAI API sends the recording to the cloud and needs an API key</string>
+    <!-- Voice engine choice: on-device recognition via sherpa-onnx -->
+    <string name="voice_engine_sherpa">On-device (offline)</string>
+    <!-- Voice engine choice: OpenAI transcription API -->
+    <string name="voice_engine_openai">OpenAI API (cloud)</string>
     <!-- Title for the OpenAI API key setting -->
     <string name="openai_api_key_title">OpenAI API key</string>
     <string name="voice_fullscreen_title">Full-screen voice panel</string>
