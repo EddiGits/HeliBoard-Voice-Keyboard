@@ -1,0 +1,82 @@
+# XcodeGen project spec for the iOS/iPadOS port of HeliBoard's voice keyboard.
+# Generate the Xcode project with:  xcodegen generate  (brew install xcodegen)
+name: VoiceBoard
+options:
+  bundleIdPrefix: com.eddigits
+  deploymentTarget:
+    iOS: "15.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    TARGETED_DEVICE_FAMILY: "1,2" # iPhone and iPad
+    CODE_SIGN_STYLE: Automatic
+    # Set your Apple Developer team here (or in Xcode's Signing & Capabilities tab)
+    # DEVELOPMENT_TEAM: XXXXXXXXXX
+
+targets:
+  VoiceBoard:
+    type: application
+    platform: iOS
+    sources:
+      - path: VoiceBoard
+      - path: Shared
+    dependencies:
+      - target: VoiceBoardKeyboard
+        embed: true
+    info:
+      path: VoiceBoard/Info.plist
+      properties:
+        CFBundleDisplayName: VoiceBoard
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        NSMicrophoneUsageDescription: >-
+          VoiceBoard records audio while you hold the mic key so it can be
+          transcribed into text with the OpenAI transcription API.
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    entitlements:
+      path: VoiceBoard/VoiceBoard.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.eddigits.voiceboard
+
+  VoiceBoardKeyboard:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: VoiceBoardKeyboard
+      - path: Shared
+    info:
+      path: VoiceBoardKeyboard/Info.plist
+      properties:
+        CFBundleDisplayName: VoiceBoard
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        NSMicrophoneUsageDescription: >-
+          VoiceBoard records audio while you hold the mic key so it can be
+          transcribed into text with the OpenAI transcription API.
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.keyboard-service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
+          NSExtensionAttributes:
+            IsASCIICapable: true
+            PrefersRightToLeft: false
+            PrimaryLanguage: en-US
+            # Required: network access for transcription + reading the shared
+            # API key are only possible with "Allow Full Access" enabled.
+            RequestsOpenAccess: true
+    entitlements:
+      path: VoiceBoardKeyboard/VoiceBoardKeyboard.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.eddigits.voiceboard
