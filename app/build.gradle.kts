@@ -60,8 +60,14 @@ android {
 
         androidComponents.onVariants { variant: ApplicationVariant ->
             if (variant.buildType == "debug") {
-                // got a little too big for GitHub after some dependency upgrades, so we remove the largest dictionary
-                variant.androidResources.ignoreAssetsPatterns = listOf("main_ro.dict")
+                // the sherpa-onnx native libs made debug APKs too big for casual sharing,
+                // so bundle only the English dictionaries there; others can be added in-app
+                variant.androidResources.ignoreAssetsPatterns = listOf(
+                    "main_bg.dict", "main_bn.dict", "main_de.dict", "main_el.dict",
+                    "main_es.dict", "main_fr.dict", "main_hu.dict", "main_it.dict",
+                    "main_nl.dict", "main_pl.dict", "main_pt-BR.dict", "main_pt-PT.dict",
+                    "main_ro.dict", "main_ru.dict", "main_sv.dict", "main_tr.dict",
+                )
                 variant.proguardFiles = emptyList()
                 //noinspection ProguardAndroidTxtUsage we intentionally use the "normal" file here
                 variant.proguardFiles.add(project.layout.buildDirectory.file(project.buildFile.parent + "/dontoptimize.pro"))
@@ -92,6 +98,9 @@ android {
         jniLibs {
             // shrinks APK by 3 MB, zipped size unchanged
             useLegacyPackaging = true
+            // the sherpa-onnx Kotlin API only loads libsherpa-onnx-jni.so, which
+            // links libonnxruntime.so directly; the C/C++ API libs are unused
+            excludes += listOf("**/libsherpa-onnx-c-api.so", "**/libsherpa-onnx-cxx-api.so")
         }
     }
 
