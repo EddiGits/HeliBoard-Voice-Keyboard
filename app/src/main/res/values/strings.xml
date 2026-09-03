@@ -242,6 +242,8 @@
     <string name="timestamp_format_title">Format for timestamp key</string>
     <!-- Title for the OpenAI API key setting -->
     <string name="openai_api_key_title">OpenAI API key</string>
+    <string name="voice_history">Voice history</string>
+    <string name="voice_mode">Voice mode</string>
     <string name="voice_mode_title">Voice-only mode</string>
     <!-- Description for voice-only mode -->
     <string name="voice_mode_description">Replace the keys with a voice panel; switch back with the keyboard button. Remembered until changed.</string>

@@ -89,6 +89,7 @@ object KeyCode {
     const val IME_HIDE_UI =                 -232
     const val VOICE_INPUT =                 -233
     const val VOICE_HISTORY =               -239 // built-in: show transcription history
+    const val VOICE_MODE_TOGGLE =           -240 // built-in: toggle voice-only mode
 
     //const val TOGGLE_SMARTBAR_VISIBILITY =  -241
     //const val TOGGLE_ACTIONS_OVERFLOW =     -242

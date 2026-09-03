@@ -788,6 +788,7 @@ public class LatinIME extends InputMethodService implements
     public void onStartInputView(final EditorInfo editorInfo, final boolean restarting) {
         mHandler.onStartInputView(editorInfo, restarting);
         mStatsUtilsManager.onStartInputView();
+        voiceInput().onWindowShown(); // voice-only mode: show panel / auto-record
     }
 
     @Override
@@ -1432,6 +1433,10 @@ public class LatinIME extends InputMethodService implements
         if (KeyCode.VOICE_HISTORY == event.getKeyCode()) {
             voiceInput().showHistory();
             return; // not a text-producing key
+        }
+        if (KeyCode.VOICE_MODE_TOGGLE == event.getKeyCode()) {
+            voiceInput().toggleVoiceMode();
+            return;
         }
         final InputTransaction completeInputTransaction =
                 mInputLogic.onCodeInput(mSettings.getCurrent(), event,

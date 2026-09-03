@@ -15,6 +15,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -48,6 +49,7 @@ import helium314.keyboard.event.Event;
 import helium314.keyboard.keyboard.KeyboardSwitcher;
 import helium314.keyboard.keyboard.internal.keyboard_parser.floris.KeyCode;
 import helium314.keyboard.latin.LatinIME;
+import helium314.keyboard.latin.common.Constants;
 import helium314.keyboard.latin.permissions.PermissionsUtil;
 import helium314.keyboard.latin.utils.DeviceProtectedUtils;
 
@@ -80,6 +82,9 @@ public class VoiceInput {
     private static final int HISTORY_MAX_ENTRIES = 200;
     private static final long HISTORY_MAX_AGE_MS = 30L * 24 * 60 * 60 * 1000;
     private static final int AUDIO_KEEP = 10;
+    // recordings shorter than this are discarded when the keyboard closes;
+    // longer ones are kept as "unsent" so a long dictation is never lost
+    private static final long KEEP_ON_HIDE_MS = 15000;
     private static final String ENTRY_SEP = "\u0002";
     private static final String FIELD_SEP = "\u0001";
 
@@ -195,32 +200,153 @@ public class VoiceInput {
         return true;
     }
 
-    /** Keyboard window became visible. */
+    /** Keyboard became visible: in voice-only mode show the panel and start recording. */
     public void onWindowShown() {
         if (mSearchActive) exitSearch();
-        if (isVoiceMode() && !mRecording && !mProcessing) {
-            final View anchor = KeyboardSwitcher.getInstance().getMainKeyboardView();
-            if (anchor != null) {
-                anchor.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        if (isVoiceMode() && !mRecording && !mProcessing) renderUi();
-                    }
-                });
+        if (!isVoiceMode()) return;
+        whenKeyboardReady(new Runnable() {
+            @Override
+            public void run() {
+                if (!isVoiceMode() || !mLatinIme.isInputViewShown()) return;
+                if (mRecording || mProcessing) {
+                    if (mPopup == null) renderUi();
+                    return;
+                }
+                if (hasKeyAndPermission()) startRecording();
+                else renderUi();
             }
+        }, 0);
+    }
+
+    // the keyboard view may not be attached/measured yet right after show
+    private void whenKeyboardReady(final Runnable action, final int attempt) {
+        final View anchor = KeyboardSwitcher.getInstance().getMainKeyboardView();
+        if (anchor != null && anchor.getWindowToken() != null && anchor.getWidth() > 0) {
+            action.run();
+            return;
+        }
+        if (attempt < 12) {
+            mHandler.postDelayed(new Runnable() {
+                @Override
+                public void run() { whenKeyboardReady(action, attempt + 1); }
+            }, 50);
         }
     }
 
-    /** Keyboard window hidden: preserve any recording instead of losing it. */
+    private boolean hasKeyAndPermission() {
+        final String apiKey = prefs().getString(PREF_API_KEY, "");
+        return apiKey != null && !apiKey.isEmpty()
+                && PermissionsUtil.checkAllPermissionsGranted(mLatinIme, Manifest.permission.RECORD_AUDIO);
+    }
+
+    /** Toolbar key: switch between voice-only mode and the normal keyboard. */
+    public void toggleVoiceMode() {
+        if (mRecording) {
+            toast("Finish or cancel the recording first");
+            return;
+        }
+        if (mSearchActive) exitSearch();
+        stopPlayback();
+        final boolean enable = !isVoiceMode();
+        setVoiceMode(enable);
+        if (enable) onWindowShown(); else dismissPopup();
+    }
+
+    /**
+     * Keyboard hidden. Short recordings (typically auto-started) are discarded;
+     * long ones are kept as "unsent" so they can be transcribed later.
+     */
     public void onWindowHidden() {
         if (mSearchActive) exitSearch();
         stopPlayback();
         if (mRecording) {
-            interruptRecording();
+            final long elapsed = mPausedElapsedMs
+                    + (mPaused ? 0 : System.currentTimeMillis() - mStartTime);
+            if (elapsed >= KEEP_ON_HIDE_MS) interruptRecording();
+            else discardRecording();
         } else if (!mProcessing) {
             dismissPopup();
         }
         keepScreenOn(false);
+    }
+
+    private void discardRecording() {
+        mHandler.removeCallbacks(mTimerTick);
+        mHandler.removeCallbacks(mLevelTick);
+        releaseRecorder();
+        mRecording = false;
+        mPaused = false;
+        if (mAudioFile != null) {
+            mAudioFile.delete();
+            mAudioFile = null;
+        }
+        dismissPopup();
+    }
+
+    // ---------- Voice-mode key row (backspace, space, period, enter) ----------
+
+    private void sendKey(final int code) {
+        mLatinIme.onCodeInput(code, Constants.NOT_A_COORDINATE, Constants.NOT_A_COORDINATE, false);
+    }
+
+    private View makeKeyRow() {
+        final LinearLayout row = new LinearLayout(mLatinIme);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+        final LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        rowParams.setMargins(0, dp(6), 0, 0);
+        row.setLayoutParams(rowParams);
+
+        final Button backspace = makePillButton("⌫", KEY_SPECIAL, null, 46);
+        final Runnable repeat = new Runnable() {
+            @Override
+            public void run() {
+                sendKey(KeyCode.DELETE);
+                mHandler.postDelayed(this, 50);
+            }
+        };
+        backspace.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        v.setPressed(true);
+                        sendKey(KeyCode.DELETE);
+                        mHandler.postDelayed(repeat, 400);
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        v.setPressed(false);
+                        mHandler.removeCallbacks(repeat);
+                        return true;
+                }
+                return false;
+            }
+        });
+        row.addView(weighted(backspace, 1.3f));
+
+        row.addView(weighted(makePillButton("Space", KEY_SPECIAL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { sendKey(Constants.CODE_SPACE); }
+        }, 46), 3.2f));
+        row.addView(weighted(makePillButton(".", KEY_SPECIAL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { sendKey('.'); }
+        }, 46), 1f));
+        row.addView(weighted(makePillButton("↵", ACCENT, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { sendKey(Constants.CODE_ENTER); }
+        }, 46), 1.4f));
+        return row;
+    }
+
+    private View weighted(final View v, final float weight) {
+        final LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(46));
+        p.weight = weight;
+        p.setMargins(dp(3), 0, dp(3), 0);
+        v.setLayoutParams(p);
+        return v;
     }
 
     /** Cancels an active recording and hides the UI. */
@@ -1160,6 +1286,7 @@ public class VoiceInput {
             }
         }
         panel.addView(content);
+        if (voiceMode) panel.addView(makeKeyRow());
         showOverKeyboard(panel, anchor);
     }
 
