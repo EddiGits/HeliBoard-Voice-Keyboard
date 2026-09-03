@@ -25,6 +25,21 @@ class App : Application() {
         DebugFlags.init(this)
         FoldableUtils.init(this)
         Settings.init(this)
+
+        // floating keyboard is disabled in this build: clear any saved "enabled"
+        // state (stored per screen width) so an accidental toggle can't persist
+        run {
+            val p = prefs()
+            val editor = p.edit()
+            var changed = false
+            for (key in p.all.keys) {
+                if (key.startsWith(Settings.PREF_FLOATING_ENABLED_PREFIX)) {
+                    editor.remove(key)
+                    changed = true
+                }
+            }
+            if (changed) editor.apply()
+        }
         SubtypeSettings.init(this)
 
         val scope = CoroutineScope(Dispatchers.Default)

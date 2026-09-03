@@ -210,7 +210,9 @@ private fun getEnabledToolbarKeys(prefs: SharedPreferences, pref: String, defaul
         val split = it.split(Separators.KV)
         if (split.last() == "true") {
             try {
-                ToolbarKey.valueOf(split.first())
+                val key = ToolbarKey.valueOf(split.first())
+                // floating keyboard is disabled in this build, never expose its toolbar key
+                if (key == ToolbarKey.FLOATING) null else key
             } catch (_: IllegalArgumentException) {
                 null
             }
