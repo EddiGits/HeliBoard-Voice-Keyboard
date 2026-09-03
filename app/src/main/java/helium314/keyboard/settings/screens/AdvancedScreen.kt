@@ -97,6 +97,7 @@ fun AdvancedSettingsScreen(
         Settings.PREF_MORE_POPUP_KEYS,
         Settings.PREF_TIMESTAMP_FORMAT,
         VoiceInput.PREF_API_KEY,
+        VoiceInput.PREF_VOICE_MODE,
         VoiceInput.PREF_FULLSCREEN_PANEL,
         "glide_lib_import_debug",
         SettingsWithoutKey.BACKUP_RESTORE,
@@ -249,6 +250,10 @@ fun createAdvancedSettings(context: Context) = listOf(
     },
     Setting(context, VoiceInput.PREF_API_KEY, R.string.openai_api_key_title) { setting ->
         TextInputPreference(setting, "", stringResource(R.string.openai_api_key_description))
+    },
+    Setting(context, VoiceInput.PREF_VOICE_MODE, R.string.voice_mode_title,
+            R.string.voice_mode_description) {
+        SwitchPreference(it, false)
     },
     Setting(context, VoiceInput.PREF_FULLSCREEN_PANEL, R.string.voice_fullscreen_title,
             R.string.voice_fullscreen_description) {

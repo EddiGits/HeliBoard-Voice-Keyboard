@@ -1009,7 +1009,15 @@ public class LatinIME extends InputMethodService implements
                 FloatingKeyboardUtils.setFloating(mInputView);
             setNavigationBarColor();
             workaroundForHuaweiStatusBarIssue();
+            voiceInput().onWindowShown(); // shows the voice-only panel if enabled
         }
+    }
+
+    private helium314.keyboard.voice.VoiceInput voiceInput() {
+        if (mVoiceInput == null) {
+            mVoiceInput = new helium314.keyboard.voice.VoiceInput(this);
+        }
+        return mVoiceInput;
     }
 
     @Override
@@ -1017,7 +1025,7 @@ public class LatinIME extends InputMethodService implements
         super.onWindowHidden();
         Log.i(TAG, "onWindowHidden");
         if (mVoiceInput != null) {
-            mVoiceInput.cancel();
+            mVoiceInput.onWindowHidden(); // preserves an in-progress recording
         }
         final MainKeyboardView mainKeyboardView = mKeyboardSwitcher.getMainKeyboardView();
         if (mainKeyboardView != null) {
@@ -1415,18 +1423,14 @@ public class LatinIME extends InputMethodService implements
     // This method is public for testability of LatinIME, but also in the future it should
     // completely replace #onCodeInput.
     public void onEvent(@NonNull final Event event) {
+        // typed keys go to the voice history search while its strip is open
+        if (mVoiceInput != null && mVoiceInput.handleSearchEvent(event)) return;
         if (KeyCode.VOICE_INPUT == event.getKeyCode()) {
             // Built-in AI voice input replaces the system voice IME hand-off
-            if (mVoiceInput == null) {
-                mVoiceInput = new helium314.keyboard.voice.VoiceInput(this);
-            }
-            mVoiceInput.onVoiceKey();
+            voiceInput().onVoiceKey();
         }
         if (KeyCode.VOICE_HISTORY == event.getKeyCode()) {
-            if (mVoiceInput == null) {
-                mVoiceInput = new helium314.keyboard.voice.VoiceInput(this);
-            }
-            mVoiceInput.showHistory();
+            voiceInput().showHistory();
             return; // not a text-producing key
         }
         final InputTransaction completeInputTransaction =

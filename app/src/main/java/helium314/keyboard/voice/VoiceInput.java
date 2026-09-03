@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.media.MediaPlayer;
 import android.media.MediaRecorder;
 import android.net.Uri;
 import android.os.Build;
@@ -16,7 +17,10 @@ import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
 import android.widget.ProgressBar;
@@ -24,38 +28,47 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.text.SimpleDateFormat;
-import java.util.Date;
-
 import java.io.BufferedReader;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
 import java.util.Locale;
 
+import helium314.keyboard.event.Event;
 import helium314.keyboard.keyboard.KeyboardSwitcher;
+import helium314.keyboard.keyboard.internal.keyboard_parser.floris.KeyCode;
 import helium314.keyboard.latin.LatinIME;
 import helium314.keyboard.latin.permissions.PermissionsUtil;
 import helium314.keyboard.latin.utils.DeviceProtectedUtils;
 
 /**
  * Built-in voice input. The mic key records audio, transcribes it with
- * OpenAI's transcription API, and commits the result as text. Two UIs:
- * an inline recording bar over the toolbar (default, Gboard-style) and an
- * optional full-screen panel over the keys. Model, audio quality, and
- * endpoint are fixed; only the API key is configurable (Settings → Advanced).
+ * OpenAI's transcription API, and commits the result as text.
+ *
+ * UI modes: an inline recording bar over the toolbar (default), an optional
+ * full-screen panel over the keys, and a persistent voice-only mode that
+ * replaces the keys with a voice panel until switched back.
+ *
+ * Also keeps a transcription history (searchable, pruned after 30 days, audio
+ * kept for the latest 10) and preserves interrupted or failed recordings as
+ * "unsent" so they can be played back and transcribed later.
  */
 public class VoiceInput {
     public static final String PREF_API_KEY = "openai_api_key";
     public static final String PREF_FULLSCREEN_PANEL = "voice_fullscreen_panel";
+    public static final String PREF_VOICE_MODE = "voice_only_mode";
     private static final String PREF_HISTORY = "voice_history";
-    private static final int HISTORY_MAX = 50;
-    private static final String ENTRY_SEP = "\u0002";
-    private static final String FIELD_SEP = "\u0001";
+    private static final String PREF_UNSENT = "voice_unsent_recording";
 
     private static final String API_URL = "https://api.openai.com/v1/audio/transcriptions";
     private static final String MODEL = "gpt-transcribe";
@@ -63,13 +76,25 @@ public class VoiceInput {
     private static final int SAMPLE_RATE = 22050;
     private static final int BIT_RATE = 192000;
 
+    private static final String AUDIO_DIR = "voice_audio";
+    private static final int HISTORY_MAX_ENTRIES = 200;
+    private static final long HISTORY_MAX_AGE_MS = 30L * 24 * 60 * 60 * 1000;
+    private static final int AUDIO_KEEP = 10;
+    private static final String ENTRY_SEP = "\u0002";
+    private static final String FIELD_SEP = "\u0001";
+
     private static final String BAR_BG = "#232328";
     private static final String PANEL_BG = "#1F1F24";
+    private static final String CARD_BG = "#2E2E34";
     private static final String TEXT = "#E9E9EC";
     private static final String TEXT_DIM = "#A8A8B0";
     private static final String KEY_SPECIAL = "#3B3B42";
     private static final String ACCENT = "#4C8DF6";
     private static final String RECORD_RED = "#F04438";
+
+    private static final int STATE_IDLE = 0;
+    private static final int STATE_RECORDING = 1;
+    private static final int STATE_PROCESSING = 2;
 
     private final LatinIME mLatinIme;
     private final Handler mHandler = new Handler(Looper.getMainLooper());
@@ -77,6 +102,7 @@ public class VoiceInput {
     private MediaRecorder mRecorder;
     private File mAudioFile;
     private PopupWindow mPopup;
+    private PopupWindow mSearchPopup;
     private TextView mTimerText;
     private View mLevelBar;
     private Button mPauseBtn;
@@ -86,13 +112,25 @@ public class VoiceInput {
     private long mStartTime = 0;
     private long mPausedElapsedMs = 0;
 
+    private MediaPlayer mPlayer;
+    private Button mPlayingBtn;
+
+    private boolean mSearchActive = false;
+    private final StringBuilder mQuery = new StringBuilder();
+
+    private static class Entry {
+        long epoch;
+        String text;
+        String audio; // file name in AUDIO_DIR, or empty
+    }
+
     private final Runnable mTimerTick = new Runnable() {
         @Override
         public void run() {
             if (!mRecording || mPaused || mTimerText == null) return;
             final long seconds =
                     (mPausedElapsedMs + System.currentTimeMillis() - mStartTime) / 1000;
-            mTimerText.setText(String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60));
+            mTimerText.setText(formatTime(seconds));
             mHandler.postDelayed(this, 1000);
         }
     };
@@ -118,9 +156,12 @@ public class VoiceInput {
         mLatinIme = latinIme;
     }
 
-    /** Entry point for the mic key. */
+    // ---------- Entry points ----------
+
+    /** Mic key tap. */
     public void onVoiceKey() {
         try {
+            if (mSearchActive) exitSearch();
             onVoiceKeyInner();
         } catch (Exception e) {
             android.util.Log.e("VoiceInput", "voice key failed", e);
@@ -130,12 +171,16 @@ public class VoiceInput {
 
     private void onVoiceKeyInner() {
         if (mRecording || mProcessing) return;
+        if (!checkReady()) return;
+        startRecording();
+    }
 
-        final SharedPreferences prefs = DeviceProtectedUtils.getSharedPreferences(mLatinIme);
+    private boolean checkReady() {
+        final SharedPreferences prefs = prefs();
         final String apiKey = prefs.getString(PREF_API_KEY, "");
         if (apiKey == null || apiKey.isEmpty()) {
             toast("Set your OpenAI API key in HeliBoard Settings → Advanced");
-            return;
+            return false;
         }
         if (!PermissionsUtil.checkAllPermissionsGranted(mLatinIme, Manifest.permission.RECORD_AUDIO)) {
             toast("Allow microphone for HeliBoard in system settings");
@@ -145,12 +190,40 @@ public class VoiceInput {
             try {
                 mLatinIme.startActivity(intent);
             } catch (Exception ignored) {}
-            return;
+            return false;
         }
-        startRecording();
+        return true;
     }
 
-    /** Cancels any active recording and hides the UI; safe to call anytime. */
+    /** Keyboard window became visible. */
+    public void onWindowShown() {
+        if (mSearchActive) exitSearch();
+        if (isVoiceMode() && !mRecording && !mProcessing) {
+            final View anchor = KeyboardSwitcher.getInstance().getMainKeyboardView();
+            if (anchor != null) {
+                anchor.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (isVoiceMode() && !mRecording && !mProcessing) renderUi();
+                    }
+                });
+            }
+        }
+    }
+
+    /** Keyboard window hidden: preserve any recording instead of losing it. */
+    public void onWindowHidden() {
+        if (mSearchActive) exitSearch();
+        stopPlayback();
+        if (mRecording) {
+            interruptRecording();
+        } else if (!mProcessing) {
+            dismissPopup();
+        }
+        keepScreenOn(false);
+    }
+
+    /** Cancels an active recording and hides the UI. */
     public void cancel() {
         mHandler.removeCallbacks(mTimerTick);
         mHandler.removeCallbacks(mLevelTick);
@@ -162,13 +235,27 @@ public class VoiceInput {
             mAudioFile.delete();
             mAudioFile = null;
         }
-        dismissPopup();
+        keepScreenOn(false);
+        if (isVoiceMode()) renderUi(); else dismissPopup();
+    }
+
+    public boolean isVoiceMode() {
+        return prefs().getBoolean(PREF_VOICE_MODE, false);
+    }
+
+    private void setVoiceMode(final boolean enabled) {
+        prefs().edit().putBoolean(PREF_VOICE_MODE, enabled).apply();
     }
 
     private boolean useFullScreenPanel() {
-        return DeviceProtectedUtils.getSharedPreferences(mLatinIme)
-                .getBoolean(PREF_FULLSCREEN_PANEL, false);
+        return prefs().getBoolean(PREF_FULLSCREEN_PANEL, false);
     }
+
+    private SharedPreferences prefs() {
+        return DeviceProtectedUtils.getSharedPreferences(mLatinIme);
+    }
+
+    // ---------- Recording ----------
 
     private void startRecording() {
         try {
@@ -193,6 +280,7 @@ public class VoiceInput {
         mPaused = false;
         mPausedElapsedMs = 0;
         mStartTime = System.currentTimeMillis();
+        keepScreenOn(true);
         renderUi();
         mHandler.post(mTimerTick);
         mHandler.post(mLevelTick);
@@ -205,52 +293,128 @@ public class VoiceInput {
                 mRecorder.resume();
                 mPaused = false;
                 mStartTime = System.currentTimeMillis();
-                if (mPauseBtn != null) mPauseBtn.setText(pauseLabel());
                 mHandler.post(mTimerTick);
                 mHandler.post(mLevelTick);
             } else {
                 mRecorder.pause();
                 mPaused = true;
                 mPausedElapsedMs += System.currentTimeMillis() - mStartTime;
-                if (mPauseBtn != null) mPauseBtn.setText(pauseLabel());
                 mHandler.removeCallbacks(mTimerTick);
                 mHandler.removeCallbacks(mLevelTick);
             }
+            if (mPauseBtn != null) mPauseBtn.setText(pauseLabel());
         } catch (Exception e) {
             toast("Pause failed: " + e.getMessage());
         }
     }
 
     private String pauseLabel() {
-        if (useFullScreenPanel()) return mPaused ? "▶ Resume" : "⏸ Pause";
+        if (isVoiceMode() || useFullScreenPanel()) return mPaused ? "▶ Resume" : "⏸ Pause";
         return mPaused ? "▶" : "⏸";
     }
 
+    /** Done: stop, park the audio as "unsent", then transcribe it. */
     private void finishRecording() {
         if (!mRecording) return;
         mHandler.removeCallbacks(mTimerTick);
         mHandler.removeCallbacks(mLevelTick);
         mRecording = false;
         mPaused = false;
+        boolean stopped = false;
         try {
             mRecorder.stop();
-            mRecorder.release();
-            mRecorder = null;
-        } catch (Exception e) {
-            releaseRecorder();
-            toast("Recording failed");
-            cancel();
+            stopped = true;
+        } catch (Exception ignored) {}
+        releaseRecorder();
+        keepScreenOn(false);
+        if (!stopped || mAudioFile == null || mAudioFile.length() < 1000) {
+            if (mAudioFile != null) mAudioFile.delete();
+            mAudioFile = null;
+            toast("Recording too short");
+            if (isVoiceMode()) renderUi(); else dismissPopup();
+            return;
+        }
+        final File unsent = parkAsUnsent(mAudioFile);
+        mAudioFile = null;
+        if (unsent == null) {
+            toast("Could not save recording");
+            if (isVoiceMode()) renderUi(); else dismissPopup();
             return;
         }
         mProcessing = true;
         renderUi();
-        transcribe();
+        transcribe(unsent);
     }
 
-    private void transcribe() {
-        final File audioFile = mAudioFile;
-        final SharedPreferences prefs = DeviceProtectedUtils.getSharedPreferences(mLatinIme);
-        final String apiKey = prefs.getString(PREF_API_KEY, "");
+    /** Keyboard hidden mid-recording: finalize and keep the audio for later. */
+    private void interruptRecording() {
+        mHandler.removeCallbacks(mTimerTick);
+        mHandler.removeCallbacks(mLevelTick);
+        mRecording = false;
+        mPaused = false;
+        boolean stopped = false;
+        try {
+            mRecorder.stop();
+            stopped = true;
+        } catch (Exception ignored) {}
+        releaseRecorder();
+        dismissPopup();
+        if (stopped && mAudioFile != null && mAudioFile.length() >= 1000) {
+            if (parkAsUnsent(mAudioFile) != null) {
+                toast("Recording saved. Long-press the mic to retrieve it.");
+            }
+        } else if (mAudioFile != null) {
+            mAudioFile.delete();
+        }
+        mAudioFile = null;
+    }
+
+    /** Moves a finished recording into permanent storage and remembers it as unsent. */
+    private File parkAsUnsent(final File source) {
+        try {
+            final File dir = audioDir();
+            // only one unsent recording is kept
+            final String old = prefs().getString(PREF_UNSENT, "");
+            if (old != null && !old.isEmpty()) new File(dir, old).delete();
+            final File dst = new File(dir, "unsent_" + System.currentTimeMillis() + ".m4a");
+            if (!source.renameTo(dst)) {
+                copyFile(source, dst);
+                source.delete();
+            }
+            prefs().edit().putString(PREF_UNSENT, dst.getName()).apply();
+            return dst;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private File unsentFile() {
+        final String name = prefs().getString(PREF_UNSENT, "");
+        if (name == null || name.isEmpty()) return null;
+        final File f = new File(audioDir(), name);
+        if (!f.isFile()) {
+            prefs().edit().remove(PREF_UNSENT).apply();
+            return null;
+        }
+        return f;
+    }
+
+    private void transcribeUnsent() {
+        final File f = unsentFile();
+        if (f == null) {
+            toast("No unsent recording");
+            return;
+        }
+        if (mRecording || mProcessing) return;
+        if (!checkReady()) return;
+        stopPlayback();
+        mProcessing = true;
+        renderUi();
+        transcribe(f);
+    }
+
+    private void transcribe(final File audioFile) {
+        final String apiKey = prefs().getString(PREF_API_KEY, "");
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -267,7 +431,7 @@ public class VoiceInput {
                             "multipart/form-data; boundary=" + boundary);
                     conn.setRequestProperty("Authorization", "Bearer " + apiKey);
                     conn.setConnectTimeout(15000);
-                    conn.setReadTimeout(120000);
+                    conn.setReadTimeout(180000);
 
                     final DataOutputStream out = new DataOutputStream(conn.getOutputStream());
                     out.writeBytes("--" + boundary + CRLF);
@@ -316,42 +480,553 @@ public class VoiceInput {
                     @Override
                     public void run() {
                         mProcessing = false;
-                        audioFile.delete();
-                        mAudioFile = null;
-                        dismissPopup();
                         if (finalText != null && finalError == null) {
-                            mLatinIme.onTextInput(finalText);
-                            saveToHistory(finalText);
+                            // keep the audio with the history entry, no longer "unsent"
+                            final long epoch = System.currentTimeMillis();
+                            final File kept = new File(audioDir(), epoch + ".m4a");
+                            String audioName = "";
+                            if (audioFile.renameTo(kept)) audioName = kept.getName();
+                            final String unsentName = prefs().getString(PREF_UNSENT, "");
+                            if (audioFile.getName().equals(unsentName)) {
+                                prefs().edit().remove(PREF_UNSENT).apply();
+                            }
+                            saveToHistory(epoch, finalText, audioName);
+                            if (mLatinIme.isInputViewShown()) {
+                                mLatinIme.onTextInput(finalText);
+                            } else {
+                                toast("Transcription saved to history");
+                            }
                         } else {
-                            toast("Transcription failed: " + finalError);
+                            toast("Transcription failed: " + finalError
+                                    + " — recording kept, long-press mic to retry");
                         }
+                        if (isVoiceMode() && mLatinIme.isInputViewShown()) renderUi();
+                        else dismissPopup();
                     }
                 });
             }
         }).start();
     }
 
-    // ---------- UI ----------
+    // ---------- History storage ----------
 
-    private void renderUi() {
-        if (useFullScreenPanel()) {
-            showPanel(mProcessing);
-        } else {
-            showBar(mProcessing);
+    private File audioDir() {
+        final File dir = new File(mLatinIme.getFilesDir(), AUDIO_DIR);
+        if (!dir.isDirectory()) dir.mkdirs();
+        return dir;
+    }
+
+    private List<Entry> loadHistory() {
+        final List<Entry> out = new ArrayList<>();
+        final String stored = prefs().getString(PREF_HISTORY, "");
+        if (stored == null || stored.isEmpty()) return out;
+        final long cutoff = System.currentTimeMillis() - HISTORY_MAX_AGE_MS;
+        boolean changed = false;
+        for (final String raw : stored.split(ENTRY_SEP, -1)) {
+            if (raw.isEmpty()) continue;
+            final String[] f = raw.split(FIELD_SEP, -1);
+            final Entry e = new Entry();
+            if (f.length >= 3) {
+                try {
+                    e.epoch = Long.parseLong(f[0]);
+                } catch (NumberFormatException ex) {
+                    e.epoch = parseLegacyDate(f[0]);
+                }
+                e.text = f[1];
+                e.audio = f[2];
+            } else if (f.length == 2) { // legacy "yyyy-MM-dd HH:mm" entries
+                e.epoch = parseLegacyDate(f[0]);
+                e.text = f[1];
+                e.audio = "";
+                changed = true;
+            } else {
+                continue;
+            }
+            if (e.epoch < cutoff) { // older than a month: drop, delete audio
+                if (!e.audio.isEmpty()) new File(audioDir(), e.audio).delete();
+                changed = true;
+                continue;
+            }
+            out.add(e);
+        }
+        if (changed) writeHistory(out);
+        return out;
+    }
+
+    private long parseLegacyDate(final String s) {
+        try {
+            final Date d = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).parse(s);
+            if (d != null) return d.getTime();
+        } catch (Exception ignored) {}
+        return System.currentTimeMillis();
+    }
+
+    private void writeHistory(final List<Entry> entries) {
+        final StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < entries.size() && i < HISTORY_MAX_ENTRIES; i++) {
+            final Entry e = entries.get(i);
+            if (i > 0) sb.append(ENTRY_SEP);
+            sb.append(e.epoch).append(FIELD_SEP)
+              .append(e.text.replace(ENTRY_SEP, " ").replace(FIELD_SEP, " "))
+              .append(FIELD_SEP).append(e.audio == null ? "" : e.audio);
+        }
+        prefs().edit().putString(PREF_HISTORY, sb.toString()).apply();
+    }
+
+    private void saveToHistory(final long epoch, final String text, final String audioName) {
+        if (text == null || text.trim().isEmpty()) return;
+        final List<Entry> entries = loadHistory();
+        final Entry e = new Entry();
+        e.epoch = epoch;
+        e.text = text;
+        e.audio = audioName == null ? "" : audioName;
+        entries.add(0, e);
+        // keep audio only for the newest AUDIO_KEEP entries
+        int withAudio = 0;
+        for (final Entry x : entries) {
+            if (x.audio.isEmpty()) continue;
+            withAudio++;
+            if (withAudio > AUDIO_KEEP) {
+                new File(audioDir(), x.audio).delete();
+                x.audio = "";
+            }
+        }
+        writeHistory(entries);
+    }
+
+    private void clearHistory() {
+        for (final Entry e : loadHistory()) {
+            if (!e.audio.isEmpty()) new File(audioDir(), e.audio).delete();
+        }
+        prefs().edit().remove(PREF_HISTORY).apply();
+    }
+
+    // ---------- Playback ----------
+
+    private void togglePlayback(final File file, final Button button) {
+        if (mPlayer != null && mPlayingBtn == button) {
+            stopPlayback();
+            return;
+        }
+        stopPlayback();
+        try {
+            mPlayer = new MediaPlayer();
+            mPlayer.setDataSource(file.getAbsolutePath());
+            mPlayer.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                @Override
+                public void onCompletion(MediaPlayer mp) { stopPlayback(); }
+            });
+            mPlayer.prepare();
+            mPlayer.start();
+            mPlayingBtn = button;
+            button.setText("■");
+        } catch (Exception e) {
+            stopPlayback();
+            toast("Cannot play: " + e.getMessage());
         }
     }
 
-    /** Inline Gboard-style bar over the toolbar area. */
-    private void showBar(final boolean processing) {
+    private void stopPlayback() {
+        if (mPlayer != null) {
+            try {
+                mPlayer.stop();
+            } catch (Exception ignored) {}
+            mPlayer.release();
+            mPlayer = null;
+        }
+        if (mPlayingBtn != null) {
+            mPlayingBtn.setText("▶");
+            mPlayingBtn = null;
+        }
+    }
+
+    private String audioDuration(final File file) {
+        try {
+            final MediaPlayer mp = new MediaPlayer();
+            mp.setDataSource(file.getAbsolutePath());
+            mp.prepare();
+            final int ms = mp.getDuration();
+            mp.release();
+            return formatTime(ms / 1000);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    // ---------- History panel ----------
+
+    /** Long-press mic: list past transcriptions and any unsent recording. */
+    public void showHistory() {
+        if (mRecording || mProcessing) return;
+        if (mSearchActive) exitSearch();
         dismissPopup();
         final Context ctx = mLatinIme;
         final View anchor = KeyboardSwitcher.getInstance().getMainKeyboardView();
         if (anchor == null || anchor.getWindowToken() == null) return;
 
-        // transparent outer container gives the bar margin from the screen edges
+        final List<Entry> entries = loadHistory();
+        final File unsent = unsentFile();
+
+        final LinearLayout panel = new LinearLayout(ctx);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackgroundColor(Color.parseColor(PANEL_BG));
+        panel.setClickable(true);
+        panel.setPadding(dp(12), dp(8), dp(12), dp(8));
+
+        // header: title, search, close
+        final LinearLayout header = new LinearLayout(ctx);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView title = new TextView(ctx);
+        title.setText("Voice history");
+        title.setTextColor(Color.parseColor(TEXT));
+        title.setTextSize(16);
+        final LinearLayout.LayoutParams titleParams =
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleParams.weight = 1f;
+        title.setLayoutParams(titleParams);
+        header.addView(title);
+        if (!entries.isEmpty()) {
+            header.addView(makeRoundIcon("🔍", KEY_SPECIAL, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { enterSearch(); }
+            }));
+        }
+        header.addView(makeRoundIcon("✕", KEY_SPECIAL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                stopPlayback();
+                if (isVoiceMode()) renderUi(); else dismissPopup();
+            }
+        }));
+        panel.addView(header);
+
+        final ScrollView scroll = new ScrollView(ctx);
+        final LinearLayout list = new LinearLayout(ctx);
+        list.setOrientation(LinearLayout.VERTICAL);
+
+        if (unsent != null) {
+            list.addView(makeUnsentCard(unsent));
+        }
+
+        if (entries.isEmpty() && unsent == null) {
+            final TextView empty = new TextView(ctx);
+            empty.setText("No transcriptions yet.\nTap the mic to dictate; long-press it to see history.");
+            empty.setTextColor(Color.parseColor(TEXT_DIM));
+            empty.setTextSize(14);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(0, dp(24), 0, dp(24));
+            list.addView(empty);
+        } else {
+            for (final Entry e : entries) list.addView(makeHistoryItem(e));
+        }
+
+        scroll.addView(list);
+        final LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        scrollParams.weight = 1f;
+        scroll.setLayoutParams(scrollParams);
+        panel.addView(scroll);
+
+        // footer: voice mode toggle, clear
+        final LinearLayout footer = new LinearLayout(ctx);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER);
+        final LinearLayout.LayoutParams footerParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        footerParams.setMargins(0, dp(6), 0, 0);
+        footer.setLayoutParams(footerParams);
+        footer.addView(makePillButton(isVoiceMode() ? "⌨ Keyboard mode" : "🎤 Voice mode", KEY_SPECIAL,
+                new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        stopPlayback();
+                        setVoiceMode(!isVoiceMode());
+                        if (isVoiceMode()) renderUi(); else dismissPopup();
+                    }
+                }, 40));
+        if (!entries.isEmpty()) {
+            footer.addView(makePillButton("Clear", KEY_SPECIAL, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    stopPlayback();
+                    clearHistory();
+                    toast("History cleared");
+                    if (isVoiceMode()) renderUi(); else dismissPopup();
+                }
+            }, 40));
+        }
+        panel.addView(footer);
+
+        showOverKeyboard(panel, anchor);
+    }
+
+    private View makeUnsentCard(final File unsent) {
+        final Context ctx = mLatinIme;
+        final LinearLayout card = new LinearLayout(ctx);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(12), dp(8), dp(8), dp(8));
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor("#3A2F2F"));
+        bg.setCornerRadius(dp(10));
+        bg.setStroke(dp(1), Color.parseColor(RECORD_RED));
+        card.setBackground(bg);
+        final LinearLayout.LayoutParams cardParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardParams.setMargins(0, 0, 0, dp(8));
+        card.setLayoutParams(cardParams);
+
+        final TextView label = new TextView(ctx);
+        final String dur = audioDuration(unsent);
+        label.setText("Unsent recording" + (dur.isEmpty() ? "" : " · " + dur));
+        label.setTextColor(Color.parseColor(TEXT));
+        label.setTextSize(14);
+        final LinearLayout.LayoutParams labelParams =
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        labelParams.weight = 1f;
+        label.setLayoutParams(labelParams);
+        card.addView(label);
+
+        final Button play = makeRoundIcon("▶", KEY_SPECIAL, null);
+        play.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { togglePlayback(unsent, play); }
+        });
+        card.addView(play);
+        card.addView(makePillButton("Transcribe", ACCENT, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { transcribeUnsent(); }
+        }, 38));
+        card.addView(makeRoundIcon("🗑", KEY_SPECIAL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                stopPlayback();
+                unsent.delete();
+                prefs().edit().remove(PREF_UNSENT).apply();
+                showHistory();
+            }
+        }));
+        return card;
+    }
+
+    private View makeHistoryItem(final Entry e) {
+        final Context ctx = mLatinIme;
+        final LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(12), dp(8), dp(6), dp(8));
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor(CARD_BG));
+        bg.setCornerRadius(dp(10));
+        row.setBackground(bg);
+        final LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rowParams.setMargins(0, 0, 0, dp(6));
+        row.setLayoutParams(rowParams);
+
+        final LinearLayout textCol = new LinearLayout(ctx);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        final LinearLayout.LayoutParams colParams =
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        colParams.weight = 1f;
+        textCol.setLayoutParams(colParams);
+        final TextView ts = new TextView(ctx);
+        ts.setText(new SimpleDateFormat("d MMM, HH:mm", Locale.getDefault()).format(new Date(e.epoch)));
+        ts.setTextColor(Color.parseColor(TEXT_DIM));
+        ts.setTextSize(10);
+        textCol.addView(ts);
+        final TextView txt = new TextView(ctx);
+        txt.setText(e.text.length() > 140 ? e.text.substring(0, 140) + "…" : e.text);
+        txt.setTextColor(Color.parseColor(TEXT));
+        txt.setTextSize(14);
+        txt.setMaxLines(3);
+        textCol.addView(txt);
+        textCol.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                stopPlayback();
+                mLatinIme.onTextInput(e.text);
+                if (isVoiceMode()) renderUi(); else dismissPopup();
+            }
+        });
+        row.addView(textCol);
+
+        if (!e.audio.isEmpty()) {
+            final File audio = new File(audioDir(), e.audio);
+            if (audio.isFile()) {
+                final Button play = makeRoundIcon("▶", KEY_SPECIAL, null);
+                play.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) { togglePlayback(audio, play); }
+                });
+                row.addView(play);
+            }
+        }
+        return row;
+    }
+
+    // ---------- History search (typed on the keyboard) ----------
+
+    private void enterSearch() {
+        stopPlayback();
+        dismissPopup();
+        mSearchActive = true;
+        mQuery.setLength(0);
+        renderSearchStrip();
+    }
+
+    private void exitSearch() {
+        mSearchActive = false;
+        mQuery.setLength(0);
+        if (mSearchPopup != null) {
+            try {
+                mSearchPopup.dismiss();
+            } catch (Exception ignored) {}
+            mSearchPopup = null;
+        }
+    }
+
+    /** Consumes key events while the search strip is open. Returns true if handled. */
+    public boolean handleSearchEvent(final Event event) {
+        if (!mSearchActive) return false;
+        final int keyCode = event.getKeyCode();
+        final int codePoint = event.getCodePoint();
+        if (keyCode == KeyCode.VOICE_INPUT || keyCode == KeyCode.VOICE_HISTORY) {
+            exitSearch();
+            return false;
+        }
+        if (keyCode == KeyCode.DELETE) {
+            if (mQuery.length() > 0) {
+                mQuery.setLength(mQuery.length() - 1);
+                renderSearchStrip();
+            } else {
+                exitSearch();
+            }
+            return true;
+        }
+        if (codePoint == 10 || codePoint == 13) { // enter closes search
+            exitSearch();
+            return true;
+        }
+        if (codePoint > 0) {
+            mQuery.appendCodePoint(codePoint);
+            renderSearchStrip();
+            return true;
+        }
+        return false; // shift, symbols page etc. behave normally
+    }
+
+    private void renderSearchStrip() {
+        if (mSearchPopup != null) {
+            try {
+                mSearchPopup.dismiss();
+            } catch (Exception ignored) {}
+            mSearchPopup = null;
+        }
+        final Context ctx = mLatinIme;
+        final View anchor = KeyboardSwitcher.getInstance().getMainKeyboardView();
+        if (anchor == null || anchor.getWindowToken() == null) return;
+
+        final String q = mQuery.toString().toLowerCase(Locale.getDefault());
+        final List<Entry> matches = new ArrayList<>();
+        for (final Entry e : loadHistory()) {
+            if (q.isEmpty() || e.text.toLowerCase(Locale.getDefault()).contains(q)) matches.add(e);
+            if (matches.size() >= 20) break;
+        }
+
+        final LinearLayout strip = new LinearLayout(ctx);
+        strip.setOrientation(LinearLayout.HORIZONTAL);
+        strip.setGravity(Gravity.CENTER_VERTICAL);
+        strip.setBackgroundColor(Color.parseColor(BAR_BG));
+        strip.setPadding(dp(10), 0, dp(6), 0);
+        strip.setClickable(true);
+
+        final TextView query = new TextView(ctx);
+        query.setText("🔍 " + mQuery + "▏");
+        query.setTextColor(Color.parseColor(TEXT));
+        query.setTextSize(15);
+        query.setMaxWidth(dp(150));
+        query.setSingleLine(true);
+        strip.addView(query);
+
+        final HorizontalScrollView scroller = new HorizontalScrollView(ctx);
+        scroller.setHorizontalScrollBarEnabled(false);
+        final LinearLayout.LayoutParams scrollParams =
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT);
+        scrollParams.weight = 1f;
+        scrollParams.setMargins(dp(8), 0, dp(4), 0);
+        scroller.setLayoutParams(scrollParams);
+        final LinearLayout chips = new LinearLayout(ctx);
+        chips.setOrientation(LinearLayout.HORIZONTAL);
+        chips.setGravity(Gravity.CENTER_VERTICAL);
+        if (matches.isEmpty()) {
+            final TextView none = new TextView(ctx);
+            none.setText("No matches");
+            none.setTextColor(Color.parseColor(TEXT_DIM));
+            none.setTextSize(13);
+            chips.addView(none);
+        }
+        for (final Entry e : matches) {
+            final String preview = e.text.length() > 40 ? e.text.substring(0, 40) + "…" : e.text;
+            final Button chip = makePillButton(preview, CARD_BG, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    exitSearch();
+                    mLatinIme.onTextInput(e.text);
+                }
+            }, 36);
+            chip.setTextSize(13);
+            chips.addView(chip);
+        }
+        scroller.addView(chips);
+        strip.addView(scroller);
+
+        strip.addView(makeRoundIcon("✕", KEY_SPECIAL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { exitSearch(); }
+        }));
+
+        final int[] loc = new int[2];
+        anchor.getLocationInWindow(loc);
+        final int stripHeight = dp(52);
+        mSearchPopup = new PopupWindow(strip, anchor.getWidth(), stripHeight);
+        mSearchPopup.setClippingEnabled(false);
+        mSearchPopup.showAtLocation(anchor, Gravity.NO_GRAVITY, loc[0], loc[1] - stripHeight);
+    }
+
+    // ---------- Recording / voice-mode UI ----------
+
+    private int currentState() {
+        if (mProcessing) return STATE_PROCESSING;
+        if (mRecording) return STATE_RECORDING;
+        return STATE_IDLE;
+    }
+
+    private void renderUi() {
+        final int state = currentState();
+        if (isVoiceMode()) {
+            showPanel(state, true);
+        } else if (state == STATE_IDLE) {
+            dismissPopup();
+        } else if (useFullScreenPanel()) {
+            showPanel(state, false);
+        } else {
+            showBar(state);
+        }
+    }
+
+    /** Inline Gboard-style bar over the toolbar area. */
+    private void showBar(final int state) {
+        dismissPopup();
+        final Context ctx = mLatinIme;
+        final View anchor = KeyboardSwitcher.getInstance().getMainKeyboardView();
+        if (anchor == null || anchor.getWindowToken() == null) return;
+
         final LinearLayout outer = new LinearLayout(ctx);
         outer.setPadding(dp(8), dp(6), dp(8), dp(4));
         outer.setClickable(true);
+        outer.setKeepScreenOn(state == STATE_RECORDING);
 
         final LinearLayout bar = new LinearLayout(ctx);
         bar.setOrientation(LinearLayout.HORIZONTAL);
@@ -361,71 +1036,18 @@ public class VoiceInput {
         barBg.setColor(Color.parseColor(BAR_BG));
         barBg.setCornerRadius(dp(28));
         bar.setBackground(barBg);
-        final LinearLayout.LayoutParams barParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(56));
-        bar.setLayoutParams(barParams);
+        bar.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
 
-        if (processing) {
-            final ProgressBar spinner = new ProgressBar(ctx);
-            final LinearLayout.LayoutParams spinParams =
-                    new LinearLayout.LayoutParams(dp(22), dp(22));
-            spinParams.setMargins(0, 0, dp(12), 0);
-            spinner.setLayoutParams(spinParams);
-            bar.addView(spinner);
-
-            final TextView status = new TextView(ctx);
-            status.setText("Transcribing…");
-            status.setTextColor(Color.parseColor(TEXT));
-            status.setTextSize(16);
-            bar.addView(status);
+        if (state == STATE_PROCESSING) {
+            bar.addView(makeSpinner(22, 12));
+            bar.addView(makeText("Transcribing…", TEXT, 16));
         } else {
-            final TextView dot = new TextView(ctx);
-            dot.setText("●");
-            dot.setTextColor(Color.parseColor(RECORD_RED));
-            dot.setTextSize(15);
-            dot.setPadding(0, 0, dp(10), 0);
-            bar.addView(dot);
-
-            mTimerText = new TextView(ctx);
-            mTimerText.setText("00:00");
-            mTimerText.setTextColor(Color.parseColor(TEXT));
-            mTimerText.setTextSize(18);
+            bar.addView(makeDot(15));
+            mTimerText = makeText("00:00", TEXT, 18);
             bar.addView(mTimerText);
-
-            // live level meter fills the middle
-            final LinearLayout levelContainer = new LinearLayout(ctx);
-            levelContainer.setGravity(Gravity.CENTER_VERTICAL);
-            final LinearLayout.LayoutParams levelContParams =
-                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT);
-            levelContParams.weight = 1f;
-            levelContParams.setMargins(dp(12), 0, dp(12), 0);
-            levelContainer.setLayoutParams(levelContParams);
-            mLevelBar = new View(ctx);
-            final LinearLayout.LayoutParams levelParams =
-                    new LinearLayout.LayoutParams(dp(24), dp(5));
-            mLevelBar.setLayoutParams(levelParams);
-            final GradientDrawable levelBg = new GradientDrawable();
-            levelBg.setColor(Color.parseColor(ACCENT));
-            levelBg.setCornerRadius(dp(3));
-            mLevelBar.setBackground(levelBg);
-            levelContainer.addView(mLevelBar);
-            bar.addView(levelContainer);
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                mPauseBtn = makeRoundIcon(pauseLabel(), KEY_SPECIAL, new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) { togglePause(); }
-                });
-                bar.addView(mPauseBtn);
-            }
-            bar.addView(makeRoundIcon("✕", KEY_SPECIAL, new View.OnClickListener() {
-                @Override
-                public void onClick(View v) { cancel(); }
-            }));
-            bar.addView(makeRoundIcon("✓", ACCENT, new View.OnClickListener() {
-                @Override
-                public void onClick(View v) { finishRecording(); }
-            }));
+            bar.addView(makeLevelContainer(true));
+            addRecordingControls(bar, false);
         }
 
         outer.addView(bar);
@@ -436,8 +1058,8 @@ public class VoiceInput {
         mPopup.showAtLocation(anchor, Gravity.NO_GRAVITY, loc[0], loc[1]);
     }
 
-    /** Optional full-screen panel over the keys. */
-    private void showPanel(final boolean processing) {
+    /** Full panel over the keys; with an icon row in voice-only mode. */
+    private void showPanel(final int state, final boolean voiceMode) {
         dismissPopup();
         final Context ctx = mLatinIme;
         final View anchor = KeyboardSwitcher.getInstance().getMainKeyboardView();
@@ -445,57 +1067,72 @@ public class VoiceInput {
 
         final LinearLayout panel = new LinearLayout(ctx);
         panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setGravity(Gravity.CENTER);
         panel.setBackgroundColor(Color.parseColor(PANEL_BG));
         panel.setClickable(true);
+        panel.setKeepScreenOn(state == STATE_RECORDING);
+        panel.setPadding(dp(8), dp(4), dp(8), dp(8));
 
-        if (processing) {
-            final ProgressBar spinner = new ProgressBar(ctx);
-            final LinearLayout.LayoutParams spinParams =
-                    new LinearLayout.LayoutParams(dp(40), dp(40));
-            spinParams.gravity = Gravity.CENTER_HORIZONTAL;
-            spinner.setLayoutParams(spinParams);
-            panel.addView(spinner);
+        if (voiceMode) {
+            final LinearLayout icons = new LinearLayout(ctx);
+            icons.setOrientation(LinearLayout.HORIZONTAL);
+            icons.setGravity(Gravity.CENTER_VERTICAL);
+            icons.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+            icons.addView(makeRoundIcon("⚙", KEY_SPECIAL, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { openSettings(); }
+            }));
+            icons.addView(makeRoundIcon("🕘", KEY_SPECIAL, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { showHistory(); }
+            }));
+            icons.addView(makeRoundIcon("🌐", KEY_SPECIAL, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    final InputMethodManager imm =
+                            (InputMethodManager) mLatinIme.getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) imm.showInputMethodPicker();
+                }
+            }));
+            final View spacer = new View(ctx);
+            final LinearLayout.LayoutParams spacerParams = new LinearLayout.LayoutParams(0, 1);
+            spacerParams.weight = 1f;
+            spacer.setLayoutParams(spacerParams);
+            icons.addView(spacer);
+            final Button keyboardBtn = makePillButton("⌨ Keyboard", KEY_SPECIAL, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (mRecording) return; // finish or cancel first
+                    setVoiceMode(false);
+                    dismissPopup();
+                }
+            }, 38);
+            icons.addView(keyboardBtn);
+            panel.addView(icons);
+        }
 
-            final TextView status = new TextView(ctx);
-            status.setText("Transcribing…");
-            status.setTextColor(Color.parseColor(TEXT_DIM));
-            status.setTextSize(16);
-            status.setGravity(Gravity.CENTER);
+        final LinearLayout content = new LinearLayout(ctx);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setGravity(Gravity.CENTER);
+        final LinearLayout.LayoutParams contentParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        contentParams.weight = 1f;
+        content.setLayoutParams(contentParams);
+
+        if (state == STATE_PROCESSING) {
+            content.addView(makeSpinner(40, 0));
+            final TextView status = makeText("Transcribing…", TEXT_DIM, 16);
             status.setPadding(0, dp(12), 0, 0);
-            panel.addView(status);
-        } else {
+            content.addView(status);
+        } else if (state == STATE_RECORDING) {
             final LinearLayout statusRow = new LinearLayout(ctx);
             statusRow.setOrientation(LinearLayout.HORIZONTAL);
             statusRow.setGravity(Gravity.CENTER);
-            final TextView dot = new TextView(ctx);
-            dot.setText("●");
-            dot.setTextColor(Color.parseColor(RECORD_RED));
-            dot.setTextSize(18);
-            dot.setPadding(0, 0, dp(10), 0);
-            statusRow.addView(dot);
-            mTimerText = new TextView(ctx);
-            mTimerText.setText("00:00");
-            mTimerText.setTextColor(Color.parseColor(TEXT));
-            mTimerText.setTextSize(30);
+            statusRow.addView(makeDot(18));
+            mTimerText = makeText("00:00", TEXT, 30);
             statusRow.addView(mTimerText);
-            panel.addView(statusRow);
-
-            final LinearLayout levelContainer = new LinearLayout(ctx);
-            levelContainer.setGravity(Gravity.CENTER);
-            final LinearLayout.LayoutParams levelContParams = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(26));
-            levelContainer.setLayoutParams(levelContParams);
-            mLevelBar = new View(ctx);
-            final LinearLayout.LayoutParams levelParams = new LinearLayout.LayoutParams(dp(24), dp(6));
-            mLevelBar.setLayoutParams(levelParams);
-            final GradientDrawable levelBg = new GradientDrawable();
-            levelBg.setColor(Color.parseColor(ACCENT));
-            levelBg.setCornerRadius(dp(3));
-            mLevelBar.setBackground(levelBg);
-            levelContainer.addView(mLevelBar);
-            panel.addView(levelContainer);
-
+            content.addView(statusRow);
+            content.addView(makeLevelContainer(false));
             final LinearLayout controls = new LinearLayout(ctx);
             controls.setOrientation(LinearLayout.HORIZONTAL);
             controls.setGravity(Gravity.CENTER);
@@ -503,38 +1140,167 @@ public class VoiceInput {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             controlsParams.setMargins(0, dp(16), 0, 0);
             controls.setLayoutParams(controlsParams);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                mPauseBtn = makePillButton(pauseLabel(), KEY_SPECIAL, new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) { togglePause(); }
-                });
-                controls.addView(mPauseBtn);
+            addRecordingControls(controls, true);
+            content.addView(controls);
+        } else { // idle, voice mode only
+            content.addView(makePillButton("🎤 Start recording", ACCENT, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { onVoiceKey(); }
+            }, 56));
+            final File unsent = unsentFile();
+            if (unsent != null) {
+                final View card = makeUnsentCard(unsent);
+                final LinearLayout.LayoutParams cardParams = (LinearLayout.LayoutParams) card.getLayoutParams();
+                cardParams.setMargins(dp(4), dp(14), dp(4), 0);
+                content.addView(card);
+            } else {
+                final TextView hint = makeText("🕘 history   ·   ⌨ back to typing", TEXT_DIM, 12);
+                hint.setPadding(0, dp(12), 0, 0);
+                content.addView(hint);
             }
-            controls.addView(makePillButton("✕ Cancel", KEY_SPECIAL, new View.OnClickListener() {
-                @Override
-                public void onClick(View v) { cancel(); }
-            }));
-            controls.addView(makePillButton("✓ Done", ACCENT, new View.OnClickListener() {
-                @Override
-                public void onClick(View v) { finishRecording(); }
-            }));
-            panel.addView(controls);
         }
+        panel.addView(content);
+        showOverKeyboard(panel, anchor);
+    }
 
-        mPopup = new PopupWindow(panel, anchor.getWidth(), anchor.getHeight());
+    private void addRecordingControls(final LinearLayout parent, final boolean labeled) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            mPauseBtn = labeled
+                    ? makePillButton(pauseLabel(), KEY_SPECIAL, null, 48)
+                    : makeRoundIcon(pauseLabel(), KEY_SPECIAL, null);
+            mPauseBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) { togglePause(); }
+            });
+            parent.addView(mPauseBtn);
+        }
+        final View.OnClickListener cancel = new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { cancel(); }
+        };
+        final View.OnClickListener done = new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { finishRecording(); }
+        };
+        if (labeled) {
+            parent.addView(makePillButton("✕ Cancel", KEY_SPECIAL, cancel, 48));
+            parent.addView(makePillButton("✓ Done", ACCENT, done, 48));
+        } else {
+            parent.addView(makeRoundIcon("✕", KEY_SPECIAL, cancel));
+            parent.addView(makeRoundIcon("✓", ACCENT, done));
+        }
+    }
+
+    private void showOverKeyboard(final View content, final View anchor) {
+        mPopup = new PopupWindow(content, anchor.getWidth(), anchor.getHeight());
         mPopup.setClippingEnabled(false);
         final int[] loc = new int[2];
         anchor.getLocationInWindow(loc);
         mPopup.showAtLocation(anchor, Gravity.NO_GRAVITY, loc[0], loc[1]);
     }
 
+    private void openSettings() {
+        try {
+            final Intent intent = new Intent(mLatinIme, helium314.keyboard.settings.SettingsActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            mLatinIme.startActivity(intent);
+        } catch (Exception e) {
+            toast("Cannot open settings");
+        }
+    }
+
+    private void keepScreenOn(final boolean on) {
+        try {
+            final android.view.Window w = mLatinIme.getWindow().getWindow();
+            if (w == null) return;
+            if (on) w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            else w.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        } catch (Exception ignored) {}
+    }
+
+    // ---------- Small view factories ----------
+
+    private TextView makeText(final String text, final String color, final int sp) {
+        final TextView t = new TextView(mLatinIme);
+        t.setText(text);
+        t.setTextColor(Color.parseColor(color));
+        t.setTextSize(sp);
+        t.setGravity(Gravity.CENTER);
+        return t;
+    }
+
+    private TextView makeDot(final int sp) {
+        final TextView dot = makeText("●", RECORD_RED, sp);
+        dot.setPadding(0, 0, dp(10), 0);
+        return dot;
+    }
+
+    private ProgressBar makeSpinner(final int sizeDp, final int marginEndDp) {
+        final ProgressBar spinner = new ProgressBar(mLatinIme);
+        final LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp));
+        p.setMargins(0, 0, dp(marginEndDp), 0);
+        p.gravity = Gravity.CENTER_HORIZONTAL;
+        spinner.setLayoutParams(p);
+        return spinner;
+    }
+
+    private View makeLevelContainer(final boolean inline) {
+        final LinearLayout container = new LinearLayout(mLatinIme);
+        container.setGravity(inline ? Gravity.CENTER_VERTICAL : Gravity.CENTER);
+        final LinearLayout.LayoutParams p = inline
+                ? new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT)
+                : new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(26));
+        if (inline) {
+            p.weight = 1f;
+            p.setMargins(dp(12), 0, dp(12), 0);
+        }
+        container.setLayoutParams(p);
+        mLevelBar = new View(mLatinIme);
+        mLevelBar.setLayoutParams(new LinearLayout.LayoutParams(dp(24), dp(inline ? 5 : 6)));
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor(ACCENT));
+        bg.setCornerRadius(dp(3));
+        mLevelBar.setBackground(bg);
+        container.addView(mLevelBar);
+        return container;
+    }
+
     private Button makeRoundIcon(final String label, final String color,
             final View.OnClickListener listener) {
+        final Button b = baseButton(label, 16);
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor(color));
+        bg.setCornerRadius(dp(21));
+        b.setBackground(bg);
+        final LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(42), dp(42));
+        params.setMargins(dp(4), 0, dp(3), 0);
+        b.setLayoutParams(params);
+        if (listener != null) b.setOnClickListener(listener);
+        return b;
+    }
+
+    private Button makePillButton(final String label, final String color,
+            final View.OnClickListener listener, final int heightDp) {
+        final Button b = baseButton(label, 15);
+        b.setPadding(dp(16), 0, dp(16), 0);
+        final GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor(color));
+        bg.setCornerRadius(dp(heightDp / 2));
+        b.setBackground(bg);
+        final LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(heightDp));
+        params.setMargins(dp(4), 0, dp(4), 0);
+        b.setLayoutParams(params);
+        if (listener != null) b.setOnClickListener(listener);
+        return b;
+    }
+
+    private Button baseButton(final String label, final int sp) {
         final Button b = new Button(mLatinIme);
         b.setText(label);
         b.setAllCaps(false);
         b.setTextColor(Color.WHITE);
-        b.setTextSize(16);
+        b.setTextSize(sp);
         b.setPadding(0, 0, 0, 0);
         b.setMinWidth(0);
         b.setMinimumWidth(0);
@@ -542,40 +1308,7 @@ public class VoiceInput {
         b.setMinimumHeight(0);
         b.setStateListAnimator(null);
         b.setElevation(0);
-        final GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor(color));
-        bg.setCornerRadius(dp(21));
-        b.setBackground(bg);
-        final LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(dp(42), dp(42));
-        params.setMargins(dp(5), 0, dp(2), 0);
-        b.setLayoutParams(params);
-        b.setOnClickListener(listener);
-        return b;
-    }
-
-    private Button makePillButton(final String label, final String color,
-            final View.OnClickListener listener) {
-        final Button b = new Button(mLatinIme);
-        b.setText(label);
-        b.setAllCaps(false);
-        b.setTextColor(Color.WHITE);
-        b.setTextSize(15);
-        b.setPadding(dp(16), 0, dp(16), 0);
-        b.setMinWidth(0);
-        b.setMinimumWidth(0);
-        b.setMinHeight(0);
-        b.setMinimumHeight(0);
-        b.setStateListAnimator(null);
-        b.setElevation(0);
-        final GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor(color));
-        bg.setCornerRadius(dp(24));
-        b.setBackground(bg);
-        final LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, dp(48));
-        params.setMargins(dp(5), 0, dp(5), 0);
-        b.setLayoutParams(params);
-        b.setOnClickListener(listener);
+        b.setSingleLine(true);
         return b;
     }
 
@@ -598,6 +1331,19 @@ public class VoiceInput {
             } catch (Exception ignored) {}
             mRecorder = null;
         }
+    }
+
+    private static void copyFile(final File from, final File to) throws Exception {
+        try (InputStream in = new FileInputStream(from);
+                OutputStream out = new FileOutputStream(to)) {
+            final byte[] buffer = new byte[8192];
+            int read;
+            while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+        }
+    }
+
+    private static String formatTime(final long seconds) {
+        return String.format(Locale.US, "%02d:%02d", seconds / 60, seconds % 60);
     }
 
     private static String extractTextFromJson(final String json) {
@@ -629,150 +1375,6 @@ public class VoiceInput {
             }
         }
         return null;
-    }
-
-    // ---------- History ----------
-
-    private void saveToHistory(final String text) {
-        if (text == null || text.trim().isEmpty()) return;
-        final SharedPreferences prefs = DeviceProtectedUtils.getSharedPreferences(mLatinIme);
-        final String timestamp = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
-                .format(new Date());
-        final String existing = prefs.getString(PREF_HISTORY, "");
-        final StringBuilder sb = new StringBuilder();
-        sb.append(timestamp).append(FIELD_SEP).append(text.replace(ENTRY_SEP, " ").replace(FIELD_SEP, " "));
-        if (!existing.isEmpty()) sb.append(ENTRY_SEP).append(existing);
-        // cap the number of stored entries
-        String[] entries = sb.toString().split(ENTRY_SEP, -1);
-        final StringBuilder capped = new StringBuilder();
-        for (int i = 0; i < entries.length && i < HISTORY_MAX; i++) {
-            if (i > 0) capped.append(ENTRY_SEP);
-            capped.append(entries[i]);
-        }
-        prefs.edit().putString(PREF_HISTORY, capped.toString()).apply();
-    }
-
-    /** Opens a panel listing past transcriptions; tap one to insert it. */
-    public void showHistory() {
-        if (mRecording || mProcessing) return;
-        dismissPopup();
-        final Context ctx = mLatinIme;
-        final View anchor = KeyboardSwitcher.getInstance().getMainKeyboardView();
-        if (anchor == null || anchor.getWindowToken() == null) return;
-
-        final String stored = DeviceProtectedUtils.getSharedPreferences(ctx)
-                .getString(PREF_HISTORY, "");
-        final String[] entries = stored.isEmpty() ? new String[0] : stored.split(ENTRY_SEP, -1);
-
-        final LinearLayout panel = new LinearLayout(ctx);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setBackgroundColor(Color.parseColor(PANEL_BG));
-        panel.setClickable(true);
-        panel.setPadding(dp(12), dp(10), dp(12), dp(10));
-
-        final LinearLayout header = new LinearLayout(ctx);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        final TextView title = new TextView(ctx);
-        title.setText("Voice history");
-        title.setTextColor(Color.parseColor(TEXT));
-        title.setTextSize(16);
-        final LinearLayout.LayoutParams titleParams =
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT);
-        titleParams.weight = 1f;
-        title.setLayoutParams(titleParams);
-        header.addView(title);
-        header.addView(makeRoundIcon("✕", KEY_SPECIAL, new View.OnClickListener() {
-            @Override
-            public void onClick(View v) { dismissPopup(); }
-        }));
-        panel.addView(header);
-
-        final ScrollView scroll = new ScrollView(ctx);
-        final LinearLayout list = new LinearLayout(ctx);
-        list.setOrientation(LinearLayout.VERTICAL);
-
-        if (entries.length == 0) {
-            final TextView empty = new TextView(ctx);
-            empty.setText("No transcriptions yet.\nTap the mic to dictate; long-press it to see history.");
-            empty.setTextColor(Color.parseColor(TEXT_DIM));
-            empty.setTextSize(14);
-            empty.setGravity(Gravity.CENTER);
-            empty.setPadding(0, dp(24), 0, dp(24));
-            list.addView(empty);
-        } else {
-            for (final String entry : entries) {
-                final String[] parts = entry.split(FIELD_SEP, 2);
-                final String ts = parts.length == 2 ? parts[0] : "";
-                final String txt = parts.length == 2 ? parts[1] : parts[0];
-
-                final LinearLayout item = new LinearLayout(ctx);
-                item.setOrientation(LinearLayout.VERTICAL);
-                item.setPadding(dp(12), dp(10), dp(12), dp(10));
-                final GradientDrawable itemBg = new GradientDrawable();
-                itemBg.setColor(Color.parseColor("#2E2E34"));
-                itemBg.setCornerRadius(dp(10));
-                item.setBackground(itemBg);
-                final LinearLayout.LayoutParams itemParams = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                itemParams.setMargins(0, 0, 0, dp(6));
-                item.setLayoutParams(itemParams);
-
-                if (!ts.isEmpty()) {
-                    final TextView tsView = new TextView(ctx);
-                    tsView.setText(ts);
-                    tsView.setTextColor(Color.parseColor(TEXT_DIM));
-                    tsView.setTextSize(10);
-                    item.addView(tsView);
-                }
-                final TextView txtView = new TextView(ctx);
-                txtView.setText(txt.length() > 120 ? txt.substring(0, 120) + "…" : txt);
-                txtView.setTextColor(Color.parseColor(TEXT));
-                txtView.setTextSize(14);
-                txtView.setMaxLines(3);
-                item.addView(txtView);
-
-                final String insertText = txt;
-                item.setOnClickListener(new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        mLatinIme.onTextInput(insertText);
-                        dismissPopup();
-                    }
-                });
-                list.addView(item);
-            }
-        }
-
-        scroll.addView(list);
-        final LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0);
-        scrollParams.weight = 1f;
-        scroll.setLayoutParams(scrollParams);
-        panel.addView(scroll);
-
-        if (entries.length > 0) {
-            final Button clearBtn = makePillButton("Clear history", KEY_SPECIAL, new View.OnClickListener() {
-                @Override
-                public void onClick(View v) {
-                    DeviceProtectedUtils.getSharedPreferences(ctx).edit().remove(PREF_HISTORY).apply();
-                    dismissPopup();
-                    toast("History cleared");
-                }
-            });
-            final LinearLayout.LayoutParams clearParams = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
-            clearParams.gravity = Gravity.CENTER_HORIZONTAL;
-            clearParams.setMargins(0, dp(8), 0, 0);
-            clearBtn.setLayoutParams(clearParams);
-            panel.addView(clearBtn);
-        }
-
-        mPopup = new PopupWindow(panel, anchor.getWidth(), anchor.getHeight());
-        mPopup.setClippingEnabled(false);
-        final int[] loc = new int[2];
-        anchor.getLocationInWindow(loc);
-        mPopup.showAtLocation(anchor, Gravity.NO_GRAVITY, loc[0], loc[1]);
     }
 
     private void toast(final String message) {
