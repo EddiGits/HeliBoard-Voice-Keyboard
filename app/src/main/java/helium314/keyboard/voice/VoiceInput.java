@@ -20,8 +20,12 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
 import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import java.text.SimpleDateFormat;
+import java.util.Date;
 
 import java.io.BufferedReader;
 import java.io.DataOutputStream;
@@ -48,6 +52,10 @@ import helium314.keyboard.latin.utils.DeviceProtectedUtils;
 public class VoiceInput {
     public static final String PREF_API_KEY = "openai_api_key";
     public static final String PREF_FULLSCREEN_PANEL = "voice_fullscreen_panel";
+    private static final String PREF_HISTORY = "voice_history";
+    private static final int HISTORY_MAX = 50;
+    private static final String ENTRY_SEP = "\u0002";
+    private static final String FIELD_SEP = "\u0001";
 
     private static final String API_URL = "https://api.openai.com/v1/audio/transcriptions";
     private static final String MODEL = "gpt-transcribe";
@@ -313,6 +321,7 @@ public class VoiceInput {
                         dismissPopup();
                         if (finalText != null && finalError == null) {
                             mLatinIme.onTextInput(finalText);
+                            saveToHistory(finalText);
                         } else {
                             toast("Transcription failed: " + finalError);
                         }
@@ -620,6 +629,150 @@ public class VoiceInput {
             }
         }
         return null;
+    }
+
+    // ---------- History ----------
+
+    private void saveToHistory(final String text) {
+        if (text == null || text.trim().isEmpty()) return;
+        final SharedPreferences prefs = DeviceProtectedUtils.getSharedPreferences(mLatinIme);
+        final String timestamp = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+                .format(new Date());
+        final String existing = prefs.getString(PREF_HISTORY, "");
+        final StringBuilder sb = new StringBuilder();
+        sb.append(timestamp).append(FIELD_SEP).append(text.replace(ENTRY_SEP, " ").replace(FIELD_SEP, " "));
+        if (!existing.isEmpty()) sb.append(ENTRY_SEP).append(existing);
+        // cap the number of stored entries
+        String[] entries = sb.toString().split(ENTRY_SEP, -1);
+        final StringBuilder capped = new StringBuilder();
+        for (int i = 0; i < entries.length && i < HISTORY_MAX; i++) {
+            if (i > 0) capped.append(ENTRY_SEP);
+            capped.append(entries[i]);
+        }
+        prefs.edit().putString(PREF_HISTORY, capped.toString()).apply();
+    }
+
+    /** Opens a panel listing past transcriptions; tap one to insert it. */
+    public void showHistory() {
+        if (mRecording || mProcessing) return;
+        dismissPopup();
+        final Context ctx = mLatinIme;
+        final View anchor = KeyboardSwitcher.getInstance().getMainKeyboardView();
+        if (anchor == null || anchor.getWindowToken() == null) return;
+
+        final String stored = DeviceProtectedUtils.getSharedPreferences(ctx)
+                .getString(PREF_HISTORY, "");
+        final String[] entries = stored.isEmpty() ? new String[0] : stored.split(ENTRY_SEP, -1);
+
+        final LinearLayout panel = new LinearLayout(ctx);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setBackgroundColor(Color.parseColor(PANEL_BG));
+        panel.setClickable(true);
+        panel.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        final LinearLayout header = new LinearLayout(ctx);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        final TextView title = new TextView(ctx);
+        title.setText("Voice history");
+        title.setTextColor(Color.parseColor(TEXT));
+        title.setTextSize(16);
+        final LinearLayout.LayoutParams titleParams =
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT);
+        titleParams.weight = 1f;
+        title.setLayoutParams(titleParams);
+        header.addView(title);
+        header.addView(makeRoundIcon("✕", KEY_SPECIAL, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { dismissPopup(); }
+        }));
+        panel.addView(header);
+
+        final ScrollView scroll = new ScrollView(ctx);
+        final LinearLayout list = new LinearLayout(ctx);
+        list.setOrientation(LinearLayout.VERTICAL);
+
+        if (entries.length == 0) {
+            final TextView empty = new TextView(ctx);
+            empty.setText("No transcriptions yet.\nTap the mic to dictate; long-press it to see history.");
+            empty.setTextColor(Color.parseColor(TEXT_DIM));
+            empty.setTextSize(14);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(0, dp(24), 0, dp(24));
+            list.addView(empty);
+        } else {
+            for (final String entry : entries) {
+                final String[] parts = entry.split(FIELD_SEP, 2);
+                final String ts = parts.length == 2 ? parts[0] : "";
+                final String txt = parts.length == 2 ? parts[1] : parts[0];
+
+                final LinearLayout item = new LinearLayout(ctx);
+                item.setOrientation(LinearLayout.VERTICAL);
+                item.setPadding(dp(12), dp(10), dp(12), dp(10));
+                final GradientDrawable itemBg = new GradientDrawable();
+                itemBg.setColor(Color.parseColor("#2E2E34"));
+                itemBg.setCornerRadius(dp(10));
+                item.setBackground(itemBg);
+                final LinearLayout.LayoutParams itemParams = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                itemParams.setMargins(0, 0, 0, dp(6));
+                item.setLayoutParams(itemParams);
+
+                if (!ts.isEmpty()) {
+                    final TextView tsView = new TextView(ctx);
+                    tsView.setText(ts);
+                    tsView.setTextColor(Color.parseColor(TEXT_DIM));
+                    tsView.setTextSize(10);
+                    item.addView(tsView);
+                }
+                final TextView txtView = new TextView(ctx);
+                txtView.setText(txt.length() > 120 ? txt.substring(0, 120) + "…" : txt);
+                txtView.setTextColor(Color.parseColor(TEXT));
+                txtView.setTextSize(14);
+                txtView.setMaxLines(3);
+                item.addView(txtView);
+
+                final String insertText = txt;
+                item.setOnClickListener(new View.OnClickListener() {
+                    @Override
+                    public void onClick(View v) {
+                        mLatinIme.onTextInput(insertText);
+                        dismissPopup();
+                    }
+                });
+                list.addView(item);
+            }
+        }
+
+        scroll.addView(list);
+        final LinearLayout.LayoutParams scrollParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0);
+        scrollParams.weight = 1f;
+        scroll.setLayoutParams(scrollParams);
+        panel.addView(scroll);
+
+        if (entries.length > 0) {
+            final Button clearBtn = makePillButton("Clear history", KEY_SPECIAL, new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    DeviceProtectedUtils.getSharedPreferences(ctx).edit().remove(PREF_HISTORY).apply();
+                    dismissPopup();
+                    toast("History cleared");
+                }
+            });
+            final LinearLayout.LayoutParams clearParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
+            clearParams.gravity = Gravity.CENTER_HORIZONTAL;
+            clearParams.setMargins(0, dp(8), 0, 0);
+            clearBtn.setLayoutParams(clearParams);
+            panel.addView(clearBtn);
+        }
+
+        mPopup = new PopupWindow(panel, anchor.getWidth(), anchor.getHeight());
+        mPopup.setClippingEnabled(false);
+        final int[] loc = new int[2];
+        anchor.getLocationInWindow(loc);
+        mPopup.showAtLocation(anchor, Gravity.NO_GRAVITY, loc[0], loc[1]);
     }
 
     private void toast(final String message) {

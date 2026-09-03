@@ -1422,6 +1422,13 @@ public class LatinIME extends InputMethodService implements
             }
             mVoiceInput.onVoiceKey();
         }
+        if (KeyCode.VOICE_HISTORY == event.getKeyCode()) {
+            if (mVoiceInput == null) {
+                mVoiceInput = new helium314.keyboard.voice.VoiceInput(this);
+            }
+            mVoiceInput.showHistory();
+            return; // not a text-producing key
+        }
         final InputTransaction completeInputTransaction =
                 mInputLogic.onCodeInput(mSettings.getCurrent(), event,
                         mKeyboardSwitcher.getKeyboardCapsMode(),
